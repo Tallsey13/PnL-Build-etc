@@ -80,7 +80,7 @@ def to_excel_bytes(name_: str, data: bytes) -> tuple[str, bytes]:
 
 
 uploads = {k: to_excel_bytes(*v) for k, v in uploads.items()}
-books = {k: pd.ExcelFile(io.BytesIO(v[1])) for k, v in uploads.items()}
+books = {k: pd.ExcelFile(io.BytesIO(v[1]), engine="openpyxl") for k, v in uploads.items()}
 
 
 def sheet_pick(kind: str, label: str, words: list[str] | None = None) -> tuple[str, pd.DataFrame]:
@@ -88,7 +88,7 @@ def sheet_pick(kind: str, label: str, words: list[str] | None = None) -> tuple[s
     default = w.guess_sheet(names, words) if words else names[0]
     sheet = st.selectbox(f"{label}: sheet", names, index=names.index(default), key=f"sh_{kind}_{label}") \
         if len(names) > 1 else names[0]
-    return sheet, books[kind].parse(sheet)
+    return sheet, pd.read_excel(books[kind], sheet_name=sheet)
 
 
 def column_pickers(fields, columns, key, cols_per_row=3) -> dict[str, str | None]:

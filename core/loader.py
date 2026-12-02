@@ -57,9 +57,14 @@ def standardize_gl(cfg: dict, raw: pd.DataFrame = None, mapping: pd.DataFrame = 
     owners = {str(k): v for k, v in (cfg.get("owners") or {}).items()}
     for code, dept in (cfg.get("departments") or {}).items():      # departments name owners too
         owners.setdefault(str(code), dept.get("owner"))
-    df["owner"] = df["cost_center"].map(owners) if "cost_center" in df.columns else None
+    # object dtype: with no owners mapped, map() returns an all-empty numeric column that newer pandas
+    # refuses to fill with text
+    owner = df["cost_center"].astype("object").map(owners) if "cost_center" in df.columns \
+        else pd.Series(None, index=df.index)
+    owner = owner.astype("object")
     if cfg.get("default_owner"):
-        df["owner"] = df["owner"].fillna(cfg["default_owner"])
+        owner = owner.where(owner.notna(), cfg["default_owner"])
+    df["owner"] = owner
 
     return df
 

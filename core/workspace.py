@@ -85,7 +85,7 @@ def check_file(inp: Input, name: str, data: bytes) -> list[str]:
     if not name.lower().endswith((".xlsx", ".xlsm", ".xls")):
         return [f"{name} isn't an Excel file. Save it as .xlsx and upload it again."]
     try:
-        book = pd.ExcelFile(io.BytesIO(data))
+        book = pd.ExcelFile(io.BytesIO(data), engine="openpyxl")
     except Exception as e:
         return [f"{name} can't be opened as Excel ({e})."]
     problems = []
@@ -93,7 +93,7 @@ def check_file(inp: Input, name: str, data: bytes) -> list[str]:
         if sheet is not None and sheet not in book.sheet_names:
             problems.append(f"No sheet named '{sheet}'. The file has: {', '.join(book.sheet_names)}.")
             continue
-        head = book.parse(sheet if sheet is not None else 0, nrows=0)
+        head = pd.read_excel(book, sheet_name=sheet if sheet is not None else 0, nrows=0)
         missing = [c for c in cols if c not in head.columns]
         if missing:
             where = f"sheet '{sheet}'" if sheet else "the first sheet"
