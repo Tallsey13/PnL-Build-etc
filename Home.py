@@ -13,10 +13,12 @@ import streamlit as st
 
 from core.config import ROOT, ConfigError, list_clients, load_config
 from core.environment import check_environment
+from core.password import require_password
 from core.settings import TOOLS, client_tools, load_settings
 
 st.set_page_config(page_title="FP&A Toolkit", page_icon="📊", layout="wide")
 os.chdir(ROOT)                                  # configs name their files from the toolkit folder
+require_password()                              # only if a password is set in Streamlit's secrets
 
 try:
     settings = load_settings()

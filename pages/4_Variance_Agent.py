@@ -12,7 +12,7 @@ import pandas as pd
 import streamlit as st
 
 from opex_agent.agent import investigate
-from opex_agent.llm import ClaudeBackend, OllamaBackend, RulesBackend
+from opex_agent.llm import ClaudeBackend, OllamaBackend, RulesBackend, claude_key_from_secrets, claude_model_from_secrets
 from opex_agent.pack import load_pack
 from opex_agent.tools import anomaly_scan, list_variances, money
 from opex_agent.writeback import write_commentary
@@ -51,13 +51,15 @@ with st.sidebar:
     units = "label"                                   # built packs are in whole dollars
 
     st.header("Model")
+    secret_key = claude_key_from_secrets()
     modes = ["Local model (Ollama)", "Rules only (no AI)", "Claude (API key)"]
-    if DEMO:
-        modes = ["Rules only (no AI)"]                   # the website runs without AI
-    start = {"ollama": 0, "rules": 1, "claude": 2}.get(AI.get("mode"), 0) if not DEMO else 0
+    if DEMO:     # the website: Claude only if the owner set a key in Streamlit's secrets, never a visitor's key
+        modes = ["Claude AI agent", "Rules only (no AI)"] if secret_key else ["Rules only (no AI)"]
+    start = 0 if DEMO else {"ollama": 0, "rules": 1, "claude": 2}.get(AI.get("mode"), 0)
     mode = st.radio("Who writes the commentary?", modes, index=start,
-                    help="Local models are free and keep data on this machine. "
-                         "Rules-only runs the same investigation with no AI.")
+                    help="With AI, the model chooses which evidence to look at and writes the commentary; "
+                         "Python does the arithmetic and checks every figure. Rules-only runs a fixed "
+                         "investigation with no AI.")
     if mode == "Local model (Ollama)":
         url = st.text_input("Ollama address", AI.get("ollama_url", "http://localhost:11434"))
         probe = OllamaBackend(url=url)
@@ -70,8 +72,12 @@ with st.sidebar:
             st.warning("Ollama isn't reachable. Start it, or switch to Rules only. "
                        "If it can't connect mid-run, the agent falls back to rules.")
         backend = OllamaBackend(model, url)
+    elif mode == "Claude AI agent":
+        backend = ClaudeBackend(secret_key, claude_model_from_secrets(AI.get("claude_model", "claude-sonnet-5-5")))
+        st.caption("The variance and the transactions the agent looks at are sent to Anthropic's API to "
+                   "write the commentary. Use Rules only to keep everything in this session.")
     elif mode == "Claude (API key)":
-        key = st.text_input("Anthropic API key", type="password")
+        key = st.text_input("Anthropic API key", value=secret_key or "", type="password")
         model = st.text_input("Model", AI.get("claude_model", "claude-sonnet-5-5"))
         backend = ClaudeBackend(key, model) if key else RulesBackend()
         if not key:

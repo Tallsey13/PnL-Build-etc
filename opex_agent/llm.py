@@ -71,3 +71,27 @@ class RulesBackend:
 
     def chat(self, messages: list[dict]) -> str:  # pragma: no cover
         raise BackendError("RulesBackend does not chat.")
+
+
+KEY_NAMES = ("ANTHROPIC_API_KEY", "anthropic_api_key", "CLAUDE_API_KEY")
+
+
+def claude_key_from_secrets() -> str | None:
+    """An Anthropic API key from Streamlit's secrets (or the environment), if the owner set one."""
+    import os
+    try:
+        import streamlit as st
+        for n in KEY_NAMES:
+            if n in st.secrets:
+                return str(st.secrets[n])
+    except Exception:                           # no secrets file
+        pass
+    return next((os.environ[n] for n in KEY_NAMES if os.environ.get(n)), None)
+
+
+def claude_model_from_secrets(default: str) -> str:
+    try:
+        import streamlit as st
+        return str(st.secrets.get("CLAUDE_MODEL", default))
+    except Exception:
+        return default
