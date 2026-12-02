@@ -20,6 +20,7 @@ class Tool:
 
 # Tools a client can switch on or off. Client Setup, Start and Health Check are always shown.
 TOOLS = {
+    "dashboard": Tool("pages/11_Dashboard.py", "Dashboard", "📈"),
     "standardize_gl": Tool("pages/2_Standardize_GL.py", "Standardize GL", "📒"),
     "pnl_mapping": Tool("pages/3_PnL_Mapping.py", "P&L", "🧾"),
     "balance_sheet": Tool("pages/6_Balance_Sheet.py", "Balance Sheet & Cash Flow", "⚖️"),

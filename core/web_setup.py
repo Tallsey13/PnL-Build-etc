@@ -357,7 +357,7 @@ def make_client(name: str, files: dict, gl_map: dict, table: pd.DataFrame, sourc
                   "columns": gl_map["columns"], "amount": gl_map["amount"]},
            "default_owner": "Budget owner",
            "departments": {str(k): v for k, v in departments.items()}}
-    tools = ["standardize_gl", "pnl_mapping", "flux", "controls"]
+    tools = ["dashboard", "standardize_gl", "pnl_mapping", "flux", "controls"]
     if tb_map:
         cfg["opening_balances"] = {"file": str(files["opening_balances"]), "sheet": tb_map["sheet"],
                                    "as_of": tb_map["as_of"], "columns": tb_map["columns"]}
