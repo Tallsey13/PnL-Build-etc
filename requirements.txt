@@ -1,0 +1,8 @@
+# Every package the toolkit uses, with the oldest version it is tested to work with.
+# Anaconda reads this through environment.yml; Streamlit's web hosting reads it directly.
+# To upgrade a package: change its line, update the environment, run Health Check.
+streamlit>=1.50
+pandas>=2.1
+numpy>=1.26
+openpyxl>=3.1
+pyyaml>=6.0

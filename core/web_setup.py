@@ -1,0 +1,410 @@
+# Outcome: Upload & map (Plan: The web demo - upload only, no saved clients).
+"""Turn a visitor's raw files into a working client, with no saved setup.
+
+The visitor uploads a GL (and optionally a budget, opening trial balance and HR workbook), confirms
+which column is which, puts each GL account on a statement line, says what each journal source is,
+and names the departments. This module makes the guesses that pre-fill those screens and writes the
+four config files (client, pnl, bs) into a temporary workspace that every tool reads (core/workspace.py).
+
+Everything a guess decides can be changed on screen; nothing here is specific to one company.
+"""
+import re
+import tempfile
+from pathlib import Path
+
+import pandas as pd
+import yaml
+
+from core.config import CURRENT_VERSION
+
+# ---------------------------------------------------------------- columns
+SYNONYMS = {
+    # GL
+    "period": ["period", "fiscal period", "accounting period", "acct period", "gl period", "month"],
+    "posting_date": ["posting date", "posted", "txn date", "transaction date", "gl date", "date"],
+    "gl_account": ["gl account", "account", "gl acct", "acct", "natural account", "account number", "acct no"],
+    "account_name": ["account name", "account description", "acct description", "acct name", "account title"],
+    "cost_center": ["department", "dept", "cost center", "cost centre", "cc", "division"],
+    "supplier": ["vendor name", "vendor", "supplier", "payee", "vendor/customer", "name"],
+    "supplier_id": ["vendor id", "vendor no", "vendor number", "supplier id", "vendor code"],
+    "supplier_class": ["vendor class", "vendor type", "supplier class"],
+    "project": ["project", "project code", "job"],
+    "description": ["memo", "line memo", "description", "line description", "narrative"],
+    "source_type": ["journal source", "source", "journal type", "je type", "daybook", "module"],
+    "voucher": ["doc no", "document", "document number", "voucher", "je number", "reference", "doc"],
+    "debit": ["debit", "dr", "debit amount"],
+    "credit": ["credit", "cr", "credit amount"],
+    "amount": ["amount", "net amount", "net", "balance", "value"],
+    # budget
+    "budget": ["budget", "plan", "budget amount", "amount", "forecast"],
+    # HR (standard names first; the toolkit's own column names)
+    "Employee ID": ["employee id", "emp id", "employee no", "employee number", "id"],
+    "Name": ["name", "full name", "employee name", "employee"],
+    "Employee": ["employee", "name", "full name", "employee name"],
+    "Department": ["department", "dept", "home dept"],
+    "Title": ["title", "job title", "position"],
+    "Hire Date": ["hire date", "start date", "date hired"],
+    "Termination Date": ["termination date", "end date", "term date", "leave date"],
+    "Annual Salary": ["annual salary", "base salary", "salary"],
+    "Effective Date": ["effective date", "date"],
+    "Move": ["move", "event", "action", "change type"],
+    "From Title": ["from title", "old title", "prior title"],
+    "To Title": ["to title", "new title"],
+    "From Department": ["from department", "old dept", "from dept", "old department"],
+    "To Department": ["to department", "new dept", "to dept", "new department"],
+    "From Salary": ["from salary", "old salary", "prior salary"],
+    "To Salary": ["to salary", "new salary"],
+    "Pay Date": ["pay date", "check date", "payment date"],
+    "Period": ["period", "pay period", "month"],
+    "Home Department": ["home department", "home dept"],
+    "Charged Department": ["charged department", "dept charged", "charged dept", "cost center"],
+    "GL Account": ["gl account", "account"],
+    "Component": ["component", "earning type", "pay type", "earning code"],
+    "Amount": ["amount", "pay amount"],
+    "Planned Headcount": ["planned headcount", "plan hc", "headcount", "plan"],
+}
+
+GL_FIELDS = [("period", True), ("gl_account", True), ("account_name", False), ("posting_date", False),
+             ("cost_center", False), ("supplier", False), ("supplier_id", False), ("supplier_class", False),
+             ("description", False), ("source_type", False), ("voucher", False), ("project", False)]
+BUDGET_FIELDS = [("period", True), ("gl_account", True), ("cost_center", False), ("budget", True)]
+HR_PARTS = {      # part: (label, default sheet words, [(standard column, required)])
+    "employees": ("Employees", ["employee", "staff", "roster"],
+                  [("Employee ID", True), ("Name", True), ("Department", True), ("Title", False),
+                   ("Hire Date", True), ("Termination Date", False), ("Annual Salary", False)]),
+    "events": ("People moves", ["event", "change", "move"],
+               [("Effective Date", True), ("Move", True), ("Employee ID", True), ("Employee", False),
+                ("From Title", False), ("To Title", False), ("From Department", False), ("To Department", False),
+                ("From Salary", False), ("To Salary", False)]),
+    "payroll_register": ("Payroll register", ["payroll", "register"],
+                         [("Pay Date", False), ("Period", True), ("Employee ID", True), ("Employee", False),
+                          ("Home Department", False), ("Charged Department", True), ("GL Account", False),
+                          ("Component", True), ("Amount", True)]),
+    "headcount_plan": ("Headcount plan", ["plan", "headcount"],
+                       [("Period", True), ("Department", True), ("Planned Headcount", True)]),
+}
+# Event words the toolkit understands; anything else is shown as "Other change"
+MOVE_WORDS = ["Hire", "Leaver - Voluntary", "Leaver - Involuntary", "Promotion", "Merit increase", "Transfer"]
+
+
+def _norm(text) -> str:
+    return re.sub(r"[^a-z0-9/]+", " ", str(text).lower()).strip()
+
+
+def guess(field: str, columns: list[str], taken: set[str]) -> str | None:
+    """Best column for a field: an exact synonym first, then a column that contains one."""
+    free = [c for c in columns if c not in taken]
+    words = SYNONYMS.get(field, [_norm(field)])
+    for w in words:
+        for c in free:
+            if _norm(c) == w:
+                return c
+    for w in words:
+        if len(w) < 4:
+            continue
+        for c in free:
+            if w in _norm(c):
+                return c
+    return None
+
+
+def guess_columns(fields: list[tuple[str, bool]], columns: list[str]) -> dict[str, str | None]:
+    """{field: column or None}, required fields first, so each column is used once."""
+    taken, out = set(), {}
+    for f, _ in sorted(fields, key=lambda x: not x[1]):
+        out[f] = guess(f, columns, taken)
+        if out[f]:
+            taken.add(out[f])
+    return {f: out[f] for f, _ in fields}
+
+
+def guess_sheet(sheets: list[str], words: list[str]) -> str:
+    for w in words:
+        for s in sheets:
+            if w in s.lower():
+                return s
+    return sheets[0]
+
+
+def detect_period_format(values: pd.Series) -> str | None:
+    from core.setup_helpers import PERIOD_FORMATS
+    sample = values.dropna().astype(str).head(200)
+    if sample.empty:
+        return None
+    for fmt in PERIOD_FORMATS:
+        try:
+            pd.to_datetime(sample, format=fmt)
+            return fmt
+        except (ValueError, TypeError):
+            continue
+    try:                                     # real Excel dates
+        pd.to_datetime(values.dropna().head(200))
+        return "%Y-%m-%d"
+    except (ValueError, TypeError):
+        return None
+
+
+# ---------------------------------------------------------------- statement lines
+PNL_LINES = [   # id, label, normal side ("credit" = revenue-like), favourable_when
+    ("revenue", "Revenue", "credit"),
+    ("cogs", "Cost of sales", "debit"),
+    ("payroll", "Payroll & benefits", "debit"),
+    ("facilities", "Rent & facilities", "debit"),
+    ("technology", "Software & IT", "debit"),
+    ("marketing", "Marketing", "debit"),
+    ("travel", "Travel, meals & entertainment", "debit"),
+    ("professional", "Professional fees & contractors", "debit"),
+    ("other_opex", "Other operating expenses", "debit"),
+    ("da", "Depreciation & amortization", "debit"),
+    ("other_net", "Interest & other, net", "debit"),
+]
+BS_LINES = [    # id, label, cash flow kind
+    ("cash", "Cash", "cash"),
+    ("receivables", "Accounts receivable", "operating"),
+    ("inventory", "Inventory", "operating"),
+    ("other_current_assets", "Prepaids & other current assets", "operating"),
+    ("fixed_assets", "Fixed assets (cost)", "investing"),
+    ("accum_depreciation", "Accumulated depreciation", "noncash"),
+    ("other_assets", "Other long-term assets", "investing"),
+    ("payables", "Accounts payable", "operating"),
+    ("accrued", "Accrued liabilities", "operating"),
+    ("deferred_revenue", "Deferred revenue", "operating"),
+    ("debt", "Debt", "financing"),
+    ("other_liabilities", "Other liabilities", "operating"),
+    ("equity", "Equity", "financing"),
+]
+LINE_LABELS = {i: l for i, l, _ in PNL_LINES} | {i: l for i, l, _ in BS_LINES}
+PNL_IDS = [i for i, _, _ in PNL_LINES]
+BS_IDS = [i for i, _, _ in BS_LINES]
+
+BS_KEYWORDS = [  # first match wins; checked against the lower-case account name
+    ("accum_depreciation", ["accumulated depreciation", "accum depr", "accumulated amort", "accum amort"]),
+    ("deferred_revenue", ["deferred revenue", "unearned", "customer deposit", "contract liabilit"]),
+    ("receivables", ["receivable", "unbilled"]),
+    ("payables", ["accounts payable", "trade payable", "a/p"]),
+    ("accrued", ["accrued", "accrual", "payroll liabilit", "taxes payable", "sales tax payable"]),
+    ("cash", ["cash", "bank", "checking", "savings", "money market", "petty"]),
+    ("inventory", ["inventory", "raw material", "work in progress", "finished goods"]),
+    ("other_current_assets", ["prepaid", "deposit", "other current asset", "advance"]),
+    ("fixed_assets", ["equipment", "furniture", "vehicle", "building", "leasehold", "computer", "fixed asset",
+                      "property", "machinery"]),
+    ("other_assets", ["intangible", "goodwill", "software development", "right of use", "investment"]),
+    ("debt", ["loan", "revolv", "credit facility", "line of credit", "note payable", "notes payable", "debt",
+              "mortgage", "borrowing"]),
+    ("equity", ["equity", "stock", "capital", "retained earnings", "distribution", "member", "partner",
+                "dividend"]),
+]
+PNL_KEYWORDS = [
+    ("da", ["depreciation", "amortization", "amortisation"]),
+    ("other_net", ["interest", "gain on", "loss on", "other income", "other expense", "foreign exchange",
+                   "fx ", "income tax"]),
+    ("revenue", ["discount", "returns", "allowance", "rebate"]),          # contra revenue
+    ("cogs", ["cost of", "cogs", "cost of sales", "cost of goods", "hosting", "materials", "subcontract",
+              "labor", "labour", "freight in", "support salar", "support payroll", "third-party software",
+              "direct"]),
+    ("revenue", ["revenue", "fees earned", "turnover"]),               # names that say revenue outright
+    ("payroll", ["salar", "wage", "payroll", "bonus", "commission", "benefit", "401k", "health", "pto",
+                 "employer tax", "fica", "overtime"]),
+    ("travel", ["travel", "meal", "entertainment", "airfare", "lodging", "hotel", "mileage", "t&e"]),
+    ("facilities", ["rent", "lease", "facilit", "utilit", "occupancy", "janitorial", "repairs"]),
+    ("technology", ["software", "saas", "telephone", "internet", "computer", "telecom", "communications",
+                    "technology", "it services", "cloud"]),
+    ("marketing", ["marketing", "advertising", "promotion", "events", "trade show", "sponsorship"]),
+    ("professional", ["legal", "accounting", "audit", "consult", "professional", "contractor", "recruit"]),
+    ("revenue", ["sales", "income", "subscription"]),
+    ("other_opex", ["insurance", "office", "supplies", "bank fee", "postage", "dues", "license", "tax",
+                    "training", "miscellaneous", "other"]),
+]
+
+
+def _match(name: str, keywords: list) -> str | None:
+    return next((line for line, words in keywords if any(w in name for w in words)), None)
+
+
+def guess_line(account: str, name: str, net: float, opening: float = 0.0) -> str:
+    """A statement line for one account, from its name, its number and which side it sits on.
+
+    Statement first: an account with an opening balance is on the balance sheet; otherwise the usual
+    numbering decides (1-3 balance sheet, 4+ P&L); with no numbering, the name does. Then the name picks
+    the line within that statement. A revenue-sounding name with a debit balance and no contra word
+    (discount, returns) becomes an other expense.
+    """
+    n = str(name or "").lower()
+    lead = str(account).strip()[:1]
+    bs_hit, pnl_hit = _match(n, BS_KEYWORDS), _match(n, PNL_KEYWORDS)
+    if abs(opening) >= 0.005:
+        on_bs = True
+    elif lead.isdigit():
+        on_bs = lead in "123" and lead != "0"
+    else:
+        on_bs = bs_hit is not None and pnl_hit is None
+    if on_bs:
+        if bs_hit:
+            return bs_hit
+        return {"1": "other_current_assets", "2": "other_liabilities", "3": "equity"}.get(lead, "other_assets")
+    if pnl_hit == "revenue" and net > 0 and not any(w in n for w in ("discount", "return", "allowance", "rebate")):
+        return "other_opex"
+    if pnl_hit:
+        return pnl_hit
+    return "revenue" if net < 0 else "other_opex"
+
+
+def account_table(gl: pd.DataFrame, opening: pd.Series | None = None) -> pd.DataFrame:
+    """One row per GL account with its name, net amount, lines and the guessed statement line."""
+    t = (gl.groupby("gl_account").agg(account_name=("account_name", "first"), net=("amount", "sum"),
+                                      lines=("amount", "size")).reset_index())
+    if opening is not None and len(opening):
+        extra = [a for a in opening.index if a not in set(t["gl_account"])]
+        t = pd.concat([t, pd.DataFrame({"gl_account": extra, "account_name": None, "net": 0.0, "lines": 0})])
+    op = opening if opening is not None else pd.Series(dtype=float)
+    t["line"] = [guess_line(a, nm, v, float(op.get(a, 0.0)))
+                 for a, nm, v in zip(t["gl_account"], t["account_name"], t["net"])]
+    num = pd.to_numeric(t["gl_account"], errors="coerce")
+    return t.assign(_n=num).sort_values(["_n", "gl_account"]).drop(columns="_n").reset_index(drop=True)
+
+
+SOURCE_KINDS = {   # what the visitor picks: the daybook the toolkit uses
+    "Supplier invoice": "Supplier Invoice",
+    "Expense report": "Supplier Invoice",
+    "Corporate card": "Manual Entry",
+    "Manual journal": "Manual Entry",
+    "Payroll": "Payroll",
+    "Bank / payment": "Banking",
+    "Customer invoice / revenue": "Revenue",
+    "Inventory": "Inventory Issue",
+    "Other": "Other",
+}
+
+
+def guess_source(value: str) -> str:
+    v = str(value).lower()
+    rules = [("Corporate card", ["card", "amex", "visa", "mastercard", "brex", "ramp", "p-card", "pcard"]),
+             ("Expense report", ["expense", "concur", "expensify", "reimburs"]),
+             ("Payroll", ["payroll", "adp", "gusto", "paychex"]),
+             ("Bank / payment", ["bank", "payment", "receipt", "cash", "transfer", "wire", "check"]),
+             ("Supplier invoice", ["ap invoice", "bill", "purchase", "vendor invoice", "ap ", "payables"]),
+             ("Customer invoice / revenue", ["ar ", "ar invoice", "revenue", "billing", "credit memo", "sales"]),
+             ("Inventory", ["inventory", "stock"]),
+             ("Manual journal", ["journal", "gj", "je", "manual", "adjust", "accrual"])]
+    for kind, words in rules:
+        if any(w in v + " " for w in words):
+            return kind
+    return "Other"
+
+
+# ---------------------------------------------------------------- configs
+def _accounts(table: pd.DataFrame, line: str) -> list[str]:
+    return [str(a) for a in table.loc[table["line"] == line, "gl_account"]]
+
+
+def make_pnl(table: pd.DataFrame) -> dict:
+    lines = []
+    for lid, label, side in PNL_LINES:
+        line = {"id": lid, "label": label, "accounts": _accounts(table, lid)}
+        if side == "credit":
+            line["sign"] = -1
+        lines.append(line)
+    opex_ids = ["payroll", "facilities", "technology", "marketing", "travel", "professional", "other_opex"]
+    lines.insert(2, {"id": "gross_margin", "label": "Gross margin", "formula": "revenue - cogs"})
+    idx = [l["id"] for l in lines].index("other_opex") + 1
+    lines.insert(idx, {"id": "opex", "label": "Total operating expenses", "formula": " + ".join(opex_ids)})
+    lines.insert(idx + 1, {"id": "ebitda", "label": "EBITDA", "formula": "gross_margin - opex"})
+    idx = [l["id"] for l in lines].index("da") + 1
+    lines.insert(idx, {"id": "ebit", "label": "Operating income", "formula": "ebitda - da"})
+    lines.append({"id": "net_income", "label": "Net income (before tax)", "formula": "ebit - other_net"})
+    return {"config_version": CURRENT_VERSION, "name": "P&L",
+            "pnl_accounts": [a for l in lines for a in l.get("accounts", [])] or ["0"],
+            "lines": lines, "bottom_line": "net_income",
+            "ratios": [{"id": "gm_pct", "label": "Gross margin %", "formula": "gross_margin / revenue"},
+                       {"id": "ebitda_pct", "label": "EBITDA margin %", "formula": "ebitda / revenue"}]}
+
+
+def make_bs(table: pd.DataFrame) -> dict:
+    lines = []
+    for lid, label, kind in BS_LINES:
+        line = {"id": lid, "label": label, "accounts": _accounts(table, lid), "cash_flow": kind}
+        if lid in ("payables", "accrued", "deferred_revenue", "debt", "other_liabilities", "equity"):
+            line["sign"] = -1
+        if lid == "equity":
+            line["add"] = "prior_year_earnings"
+            line["cf_label"] = "Equity changes"
+        if lid == "debt":
+            line["cf_label"] = "Borrowings (repayments)"
+        if lid in ("fixed_assets", "other_assets"):
+            line["cf_label"] = "Capital expenditures" if lid == "fixed_assets" else "Other investments"
+        lines.append(line)
+    ids = [l["id"] for l in lines]
+    lines.insert(ids.index("other_assets") + 1, {"id": "total_assets", "label": "Total assets",
+                 "formula": "cash + receivables + inventory + other_current_assets + fixed_assets"
+                            " + accum_depreciation + other_assets"})
+    ids = [l["id"] for l in lines]
+    lines.insert(ids.index("other_liabilities") + 1, {"id": "total_liabilities", "label": "Total liabilities",
+                 "formula": "payables + accrued + deferred_revenue + debt + other_liabilities"})
+    lines.append({"id": "current_earnings", "label": "Current-year earnings", "special": "current_year_earnings"})
+    lines.append({"id": "total_equity", "label": "Total equity", "formula": "equity + current_earnings"})
+    lines.append({"id": "total_liabilities_equity", "label": "Total liabilities & equity",
+                  "formula": "total_liabilities + total_equity"})
+    return {"config_version": CURRENT_VERSION, "name": "Balance Sheet",
+            "bs_accounts": [a for l in lines for a in l.get("accounts", [])] or ["0"],
+            "lines": lines, "balance_check": ["total_assets", "total_liabilities_equity"]}
+
+
+def make_client(name: str, files: dict, gl_map: dict, table: pd.DataFrame, sources: dict, departments: dict,
+                budget_map: dict | None = None, tb_map: dict | None = None, hr_map: dict | None = None) -> dict:
+    """client.yaml from the visitor's choices. files: {kind: path}; *_map: what the screens collected."""
+    cfg = {"config_version": CURRENT_VERSION, "client": name,
+           "gl": {"file": str(files["gl"]), "sheet": gl_map["sheet"], "period_format": gl_map["period_format"],
+                  "columns": gl_map["columns"], "amount": gl_map["amount"]},
+           "default_owner": "Budget owner",
+           "departments": {str(k): v for k, v in departments.items()}}
+    tools = ["standardize_gl", "pnl_mapping", "flux", "controls"]
+    if tb_map:
+        cfg["opening_balances"] = {"file": str(files["opening_balances"]), "sheet": tb_map["sheet"],
+                                   "as_of": tb_map["as_of"], "columns": tb_map["columns"]}
+        tools.append("balance_sheet")
+    if budget_map:
+        cfg["budget"] = {"file": str(files["budget"]), "sheet": budget_map["sheet"],
+                         "period_format": budget_map["period_format"], "columns": budget_map["columns"]}
+    daybooks = {str(s): SOURCE_KINDS[k] for s, k in sources.items()}
+    sections = [{"name": LINE_LABELS[l], "accounts": _accounts(table, l), **({"te": True} if l == "travel" else {})}
+                for l in ("facilities", "technology", "marketing", "travel", "professional", "other_opex")
+                if _accounts(table, l)]
+    if budget_map and sections:
+        cfg["opex_packs"] = {"sections": sections, "payroll_accounts": _accounts(table, "payroll") or ["0"],
+                             "consolidated": {"name": "All departments", "owner": "Finance"},
+                             "daybooks": daybooks,
+                             "te": {"card_sources": [s for s, k in sources.items() if k == "Corporate card"]}}
+        tools += ["opex_packs", "variance_agent"]
+    else:
+        cfg["opex_packs"] = {"daybooks": daybooks, "sections": sections,
+                             "te": {"card_sources": [s for s, k in sources.items() if k == "Corporate card"]}}
+    if hr_map:
+        hr = {"file": str(files["hr"])}
+        for part, spec in hr_map.items():
+            if part == "pay_components":
+                continue
+            hr[part] = {"sheet": spec["sheet"], "columns": spec["columns"]}
+        if "payroll_register" in hr:
+            hr["payroll_register"]["pay_components"] = hr_map.get("pay_components") or ["Pay"]
+        cfg["hr"] = hr
+    cfg["tools"] = tools
+    return cfg
+
+
+def build(name: str, uploads: dict[str, tuple[str, bytes]], gl_map, table, sources, departments,
+          budget_map=None, tb_map=None, hr_map=None) -> Path:
+    """Write the uploads and the three configs into a fresh temporary workspace; return its folder."""
+    root = Path(tempfile.mkdtemp(prefix="toolkit_"))
+    slug = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_") or "company"
+    ws = root / slug
+    (ws / "data").mkdir(parents=True)
+    files = {}
+    for kind, (fname, data) in uploads.items():
+        path = ws / "data" / f"{kind}_{Path(fname).name}"
+        path.write_bytes(data)
+        files[kind] = path
+    cfg = make_client(name, files, gl_map, table, sources, departments, budget_map, tb_map, hr_map)
+    cfg["output"] = str(ws / "output" / f"{name} - Standardized GL.xlsx")
+    for fname, content in (("client.yaml", cfg), ("pnl.yaml", make_pnl(table)), ("bs.yaml", make_bs(table))):
+        (ws / fname).write_text(yaml.safe_dump(content, sort_keys=False, allow_unicode=True), encoding="utf-8")
+    return ws

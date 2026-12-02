@@ -1,0 +1,24 @@
+# Toolkit-wide settings: the same for every client. Client-specific settings live in
+# clients/<name>/client.yaml instead.
+config_version: 1
+
+# Demo mode is for the public website: it hides saving and upgrades and runs the agent
+# in Rules mode. Visitors can still upload files on Load Data; they last for the visit only. On a web host, setting the
+# environment variable TOOLKIT_DEMO_MODE=1 turns it on without editing this file.
+demo_mode: true
+
+ai:                           # the Variance Agent screen's starting choices
+  mode: ollama                # ollama, rules or claude
+  ollama_url: http://localhost:11434
+  ollama_model: qwen2.5:7b
+  claude_model: claude-sonnet-5-5
+
+materiality:                  # the Variance Agent screen's starting thresholds
+  min_dollars: 1500
+  min_pct: 0.05               # 5%
+
+flux:                         # a P&L line is flagged when a variance passes both
+  min_dollars: 10000
+  min_pct: 0.10               # 10%
+
+output_folder: output         # where the command-line runners write their files

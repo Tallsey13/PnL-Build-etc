@@ -1,0 +1,12 @@
+# Generated files: rebuilt by the tools, never published
+output/*
+!output/.keep
+__pycache__/
+*.pyc
+*.bak
+# Secrets for Streamlit hosting (API keys) stay off GitHub
+.streamlit/secrets.toml
+
+# The website copy, rebuilt by make_web_package.py
+web_package/
+web_package.zip

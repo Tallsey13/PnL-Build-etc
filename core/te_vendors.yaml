@@ -1,0 +1,47 @@
+# How card merchants are grouped into vendors and vendor types on the T&E Vendors tab.
+# The first rule whose `match` text appears in the merchant / description wins (case doesn't matter).
+# A client can add or override rules in client.yaml under opex_packs: te_vendor_rules.
+config_version: 1
+
+rules:
+  # Air
+  - {match: DELTA AIR, vendor: Delta Air Lines, type: Air}
+  - {match: SOUTHWES, vendor: Southwest Airlines, type: Air}
+  - {match: AMERICAN AIR, vendor: American Airlines, type: Air}
+  - {match: UNITED, vendor: United Airlines, type: Air}
+  - {match: ALASKA AIR, vendor: Alaska Airlines, type: Air}
+  - {match: JETBLUE, vendor: JetBlue, type: Air}
+  - {match: ALLEGIANT, vendor: Allegiant Air, type: Air}
+  - {match: SPIRIT AIR, vendor: Spirit Airlines, type: Air}
+  # Hotel
+  - {match: HAMPTON INN, vendor: Hampton Inn (Hilton), type: Hotel}
+  - {match: EMBASSY SUITES, vendor: Embassy Suites (Hilton), type: Hotel}
+  - {match: HILTON, vendor: Hilton, type: Hotel}
+  - {match: COURTYARD, vendor: Courtyard (Marriott), type: Hotel}
+  - {match: RESIDENCE INN, vendor: Residence Inn (Marriott), type: Hotel}
+  - {match: MARRIOTT, vendor: Marriott, type: Hotel}
+  - {match: WESTIN, vendor: Westin, type: Hotel}
+  - {match: SHERATON, vendor: Sheraton, type: Hotel}
+  - {match: HYATT, vendor: Hyatt, type: Hotel}
+  - {match: HOLIDAY INN, vendor: Holiday Inn (IHG), type: Hotel}
+  - {match: OMNI, vendor: Omni Hotels, type: Hotel}
+  # Car rental and ground transport
+  - {match: ENTERPRISE, vendor: Enterprise, type: Car rental}
+  - {match: NATIONAL CAR, vendor: National Car Rental, type: Car rental}
+  - {match: HERTZ, vendor: Hertz, type: Car rental}
+  - {match: AVIS, vendor: Avis, type: Car rental}
+  - {match: UBER *EATS, vendor: Uber Eats, type: Meals}
+  - {match: UBER, vendor: Uber, type: Ground transport}
+  - {match: LYFT, vendor: Lyft, type: Ground transport}
+  - {match: AMTRAK, vendor: Amtrak, type: Ground transport}
+  - {match: PARKING, vendor: Airport parking, type: Ground transport}
+  - {match: SHELL OIL, vendor: Fuel, type: Ground transport}
+  # Meals
+  - {match: DOORDASH, vendor: DoorDash, type: Meals}
+  - {match: PANERA, vendor: Panera Bread, type: Meals}
+  - {match: CHICK-FIL-A, vendor: Chick-fil-A, type: Meals}
+  # Reimbursements with no merchant
+  - {match: MILEAGE, vendor: Mileage reimbursement, type: Mileage}
+  # Travel agencies
+  - {match: CONCUR, vendor: Travel agency fees, type: Travel agency}
+  - {match: NAVAN, vendor: Travel agency fees, type: Travel agency}
