@@ -54,6 +54,9 @@ def load_config(path, kind: str | None = None) -> dict:
     missing = [key for key in REQUIRED[kind] if not _has(cfg, key)]
     if missing:
         raise ConfigError(f"{path} is missing required setting(s): {', '.join(missing)}.")
+    if kind == "client" and cfg.get("entities"):
+        from core.entity import scope_from_session
+        cfg = scope_from_session(cfg)            # the sidebar's Entity choice (each entity or consolidated)
     return cfg
 
 

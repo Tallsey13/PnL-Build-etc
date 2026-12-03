@@ -27,6 +27,7 @@ except ConfigError as e:
     st.stop()
 
 tools, problem = [], None
+clients, folder = [], None
 demo = settings["demo_mode"]
 ws = st.session_state.get("workspace")
 uploaded = bool(ws and ws.get("source") == "upload" and Path(ws["folder"]).exists())
@@ -59,6 +60,24 @@ with st.sidebar:
                 tools = client_tools(load_config((Path(ws["folder"]) if using_load else folder) / "client.yaml"))
             except ConfigError as e:
                 problem = str(e)
+    # Entity: each legal entity on its own, or the group consolidated (core/entity.py)
+    active = Path(ws["folder"]) if uploaded else (Path(ws["folder"]) if (not demo and ws and clients and
+                                                                         ws["source"] == str(folder)) else
+                                                 (folder if not demo and clients else None))
+    try:
+        ent_cfg = load_config(active / "client.yaml") if active else {}
+    except ConfigError:
+        ent_cfg = {}
+    if ent_cfg.get("entities"):
+        from core.entity import CONSOLIDATED, names
+        options = [CONSOLIDATED] + list(names(ent_cfg))
+        if st.session_state.get("entity") not in options:
+            st.session_state["entity"] = CONSOLIDATED
+        st.selectbox("Entity", options, key="entity",
+                     format_func=lambda c: "Consolidated (all entities)" if c == CONSOLIDATED else
+                     (names(ent_cfg)[c] if names(ent_cfg)[c] == c else f"{names(ent_cfg)[c]} ({c})"),
+                     help="Every screen and download follows this choice. Consolidated adds the entities up "
+                          "and removes intercompany.")
     if problem:
         st.error(f"This setup needs attention.\n\n{problem}")
     if not demo:
@@ -66,12 +85,12 @@ with st.sidebar:
         if outdated:
             st.warning(f"Package(s) missing or too old: {', '.join(outdated)}. Open **Health Check**.")
 
-pages = [st.Page("pages/0_Start.py", title="Start", icon="🏠", default=True),
-         st.Page("pages/1_Upload.py", title="Upload your files", icon="⬆️")]
+pages = [st.Page("screens/0_Start.py", title="Start", icon="🏠", default=True),
+         st.Page("screens/1_Upload.py", title="Upload your files", icon="⬆️")]
 if not demo:
-    pages += [st.Page("pages/1_Load_Data.py", title="Load Data", icon="📥"),
-              st.Page("pages/1_Client_Setup.py", title="Client Setup", icon="🗂️")]
+    pages += [st.Page("screens/1_Load_Data.py", title="Load Data", icon="📥"),
+              st.Page("screens/1_Client_Setup.py", title="Client Setup", icon="🗂️")]
 pages += [st.Page(TOOLS[t].file, title=TOOLS[t].title, icon=TOOLS[t].icon) for t in tools]
 if not demo:
-    pages.append(st.Page("pages/9_Health_Check.py", title="Health Check", icon="✅"))
+    pages.append(st.Page("screens/9_Health_Check.py", title="Health Check", icon="✅"))
 st.navigation(pages).run()

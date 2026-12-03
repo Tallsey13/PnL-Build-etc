@@ -25,6 +25,10 @@ def load_opening(cfg: dict) -> tuple[pd.Series, list[str]]:
     raw = pd.read_excel(ob["file"], sheet_name=ob.get("sheet", 0))
     df = raw[list(ob["columns"])].rename(columns=ob["columns"])
     df["gl_account"] = as_id(df["gl_account"])
+    if "entity" in df.columns:                    # the chosen entity, or all with intercompany eliminated
+        from core.entity import apply
+        df["entity"] = as_id(df["entity"])
+        df = apply(df, cfg)
     if "amount" not in df.columns:
         df["amount"] = pd.to_numeric(df["debit"], errors="coerce").fillna(0) - \
                        pd.to_numeric(df["credit"], errors="coerce").fillna(0)

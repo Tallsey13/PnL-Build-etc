@@ -26,6 +26,10 @@ def load_hr(cfg: dict) -> dict | None:
             df = pd.read_excel(h["file"], sheet_name=spec.get("sheet", part))
             if spec.get("columns"):
                 df = df.rename(columns=spec["columns"])
+            if "Entity" in df.columns:            # the chosen entity's people (all of them when consolidated)
+                from core.entity import CONSOLIDATED, scope
+                if scope(cfg) != CONSOLIDATED and cfg.get("entities"):
+                    df = df[df["Entity"].astype(str).str.strip() == scope(cfg)]
             out[part] = df
     reg = h.get("payroll_register") or {}
     out["pay_components"] = reg.get("pay_components", ["Pay"])   # earning types that are base pay

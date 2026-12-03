@@ -31,13 +31,15 @@ def load_budget(cfg: dict, account_names: dict[str, str] | None = None) -> tuple
     if periods.isna().any():
         problems.append(f"{int(periods.isna().sum())} period(s) don't match the format {b.get('period_format')}.")
     df["period"] = periods.dt.strftime("%Y-%m")
-    for c in ("gl_account", "cost_center"):
+    for c in ("gl_account", "cost_center", "entity"):
         if c in df.columns:
             df[c] = as_id(df[c])
     if "cost_center" not in df.columns:
         df["cost_center"] = pd.NA
+    from core.entity import apply                  # the chosen entity, or all with intercompany eliminated
+    df = apply(df, cfg)
 
-    key = ["period", "gl_account", "cost_center"]
+    key = ["period", "gl_account", "cost_center"] + (["entity"] if "entity" in df.columns else [])
     dupes = int(df.duplicated(key).sum())
     if dupes:
         problems.append(f"{dupes} duplicate budget row(s) for the same period, account and department.")

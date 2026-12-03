@@ -13,22 +13,22 @@ from core.config import ROOT, ConfigError, load_config
 
 @dataclass(frozen=True)
 class Tool:
-    file: str         # the screen, in pages/
+    file: str         # the screen, in screens/
     title: str        # its name in the sidebar
     icon: str
 
 
 # Tools a client can switch on or off. Client Setup, Start and Health Check are always shown.
 TOOLS = {
-    "dashboard": Tool("pages/11_Dashboard.py", "Dashboard", "📈"),
-    "standardize_gl": Tool("pages/2_Standardize_GL.py", "Standardize GL", "📒"),
-    "pnl_mapping": Tool("pages/3_PnL_Mapping.py", "P&L", "🧾"),
-    "balance_sheet": Tool("pages/6_Balance_Sheet.py", "Balance Sheet & Cash Flow", "⚖️"),
-    "flux": Tool("pages/7_Flux.py", "Flux Analysis", "🔎"),
-    "controls": Tool("pages/8_Controls.py", "Control Checks", "🛡️"),
-    "covenants": Tool("pages/10_Covenants.py", "Covenants", "📏"),
-    "opex_packs": Tool("pages/5_Opex_Packs.py", "Opex Packs", "📦"),
-    "variance_agent": Tool("pages/4_Variance_Agent.py", "Variance Agent", "📊"),
+    "dashboard": Tool("screens/11_Dashboard.py", "Dashboard", "📈"),
+    "standardize_gl": Tool("screens/2_Standardize_GL.py", "Standardize GL", "📒"),
+    "pnl_mapping": Tool("screens/3_PnL_Mapping.py", "P&L", "🧾"),
+    "balance_sheet": Tool("screens/6_Balance_Sheet.py", "Balance Sheet & Cash Flow", "⚖️"),
+    "flux": Tool("screens/7_Flux.py", "Flux Analysis", "🔎"),
+    "controls": Tool("screens/8_Controls.py", "Control Checks", "🛡️"),
+    "covenants": Tool("screens/10_Covenants.py", "Covenants", "📏"),
+    "opex_packs": Tool("screens/5_Opex_Packs.py", "Opex Packs", "📦"),
+    "variance_agent": Tool("screens/4_Variance_Agent.py", "Variance Agent", "📊"),
 }
 
 

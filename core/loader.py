@@ -37,7 +37,7 @@ def standardize_gl(cfg: dict, raw: pd.DataFrame = None, mapping: pd.DataFrame = 
     df["period"] = pd.to_datetime(df["period"].astype(str), format=g["period_format"]).dt.strftime("%Y-%m")
 
     # 4. ID columns as text
-    for c in ("gl_account", "cost_center", "voucher", "supplier_id", "project"):
+    for c in ("gl_account", "cost_center", "voucher", "supplier_id", "project", "entity"):
         if c in df.columns:
             df[c] = as_id(df[c])
 
@@ -66,7 +66,9 @@ def standardize_gl(cfg: dict, raw: pd.DataFrame = None, mapping: pd.DataFrame = 
         owner = owner.where(owner.notna(), cfg["default_owner"])
     df["owner"] = owner
 
-    return df
+    # 7. Entities: keep the chosen entity, or all of them with intercompany eliminated (core/entity.py)
+    from core.entity import apply
+    return apply(df, cfg)
 
 
 def run_checks(gl: pd.DataFrame, client: str) -> pd.DataFrame:

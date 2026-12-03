@@ -20,6 +20,8 @@ from core.config import CURRENT_VERSION
 # ---------------------------------------------------------------- columns
 SYNONYMS = {
     # GL
+    "entity": ["company", "entity", "legal entity", "company code", "entity code", "subsidiary", "co"],
+    "Entity": ["company", "entity", "legal entity", "company code", "entity code", "subsidiary"],
     "period": ["period", "fiscal period", "accounting period", "acct period", "gl period", "month"],
     "posting_date": ["posting date", "posted", "txn date", "transaction date", "gl date", "date"],
     "gl_account": ["gl account", "account", "gl acct", "acct", "natural account", "account number", "acct no"],
@@ -64,24 +66,24 @@ SYNONYMS = {
     "Planned Headcount": ["planned headcount", "plan hc", "headcount", "plan"],
 }
 
-GL_FIELDS = [("period", True), ("gl_account", True), ("account_name", False), ("posting_date", False),
+GL_FIELDS = [("period", True), ("gl_account", True), ("entity", False), ("account_name", False), ("posting_date", False),
              ("cost_center", False), ("supplier", False), ("supplier_id", False), ("supplier_class", False),
              ("description", False), ("source_type", False), ("voucher", False), ("project", False)]
-BUDGET_FIELDS = [("period", True), ("gl_account", True), ("cost_center", False), ("budget", True)]
+BUDGET_FIELDS = [("period", True), ("gl_account", True), ("cost_center", False), ("entity", False), ("budget", True)]
 HR_PARTS = {      # part: (label, default sheet words, [(standard column, required)])
     "employees": ("Employees", ["employee", "staff", "roster"],
-                  [("Employee ID", True), ("Name", True), ("Department", True), ("Title", False),
+                  [("Employee ID", True), ("Name", True), ("Department", True), ("Entity", False), ("Title", False),
                    ("Hire Date", True), ("Termination Date", False), ("Annual Salary", False)]),
     "events": ("People moves", ["event", "change", "move"],
-               [("Effective Date", True), ("Move", True), ("Employee ID", True), ("Employee", False),
+               [("Effective Date", True), ("Move", True), ("Employee ID", True), ("Entity", False), ("Employee", False),
                 ("From Title", False), ("To Title", False), ("From Department", False), ("To Department", False),
                 ("From Salary", False), ("To Salary", False)]),
     "payroll_register": ("Payroll register", ["payroll", "register"],
-                         [("Pay Date", False), ("Period", True), ("Employee ID", True), ("Employee", False),
+                         [("Pay Date", False), ("Period", True), ("Employee ID", True), ("Entity", False), ("Employee", False),
                           ("Home Department", False), ("Charged Department", True), ("GL Account", False),
                           ("Component", True), ("Amount", True)]),
     "headcount_plan": ("Headcount plan", ["plan", "headcount"],
-                       [("Period", True), ("Department", True), ("Planned Headcount", True)]),
+                       [("Period", True), ("Department", True), ("Entity", False), ("Planned Headcount", True)]),
 }
 # Event words the toolkit understands; anything else is shown as "Other change"
 MOVE_WORDS = ["Hire", "Leaver - Voluntary", "Leaver - Involuntary", "Promotion", "Merit increase", "Transfer"]
@@ -249,6 +251,15 @@ def guess_line(account: str, name: str, net: float, opening: float = 0.0) -> str
     return "revenue" if net < 0 else "other_opex"
 
 
+INTERCO_WORDS = ("intercompany", "inter-company", "inter company", "affiliate", "due from related", "due to related",
+                 "due from parent", "due to parent", "due from subsidiar", "due to subsidiar", "i/c ")
+
+
+def is_intercompany(name) -> bool:
+    n = f"{str(name or '').lower()} "
+    return any(w in n for w in INTERCO_WORDS)
+
+
 def account_table(gl: pd.DataFrame, opening: pd.Series | None = None) -> pd.DataFrame:
     """One row per GL account with its name, net amount, lines and the guessed statement line."""
     t = (gl.groupby("gl_account").agg(account_name=("account_name", "first"), net=("amount", "sum"),
@@ -259,6 +270,7 @@ def account_table(gl: pd.DataFrame, opening: pd.Series | None = None) -> pd.Data
     op = opening if opening is not None else pd.Series(dtype=float)
     t["line"] = [guess_line(a, nm, v, float(op.get(a, 0.0)))
                  for a, nm, v in zip(t["gl_account"], t["account_name"], t["net"])]
+    t["interco"] = [is_intercompany(nm) for nm in t["account_name"]]
     num = pd.to_numeric(t["gl_account"], errors="coerce")
     return t.assign(_n=num).sort_values(["_n", "gl_account"]).drop(columns="_n").reset_index(drop=True)
 
@@ -350,13 +362,19 @@ def make_bs(table: pd.DataFrame) -> dict:
 
 
 def make_client(name: str, files: dict, gl_map: dict, table: pd.DataFrame, sources: dict, departments: dict,
-                budget_map: dict | None = None, tb_map: dict | None = None, hr_map: dict | None = None) -> dict:
+                budget_map: dict | None = None, tb_map: dict | None = None, hr_map: dict | None = None,
+                entities: dict | None = None) -> dict:
     """client.yaml from the visitor's choices. files: {kind: path}; *_map: what the screens collected."""
     cfg = {"config_version": CURRENT_VERSION, "client": name,
            "gl": {"file": str(files["gl"]), "sheet": gl_map["sheet"], "period_format": gl_map["period_format"],
                   "columns": gl_map["columns"], "amount": gl_map["amount"]},
            "default_owner": "Budget owner",
            "departments": {str(k): v for k, v in departments.items()}}
+    if entities and len(entities) > 1:            # each entity on its own, plus consolidated
+        cfg["entities"] = {str(k): {"name": v} for k, v in entities.items()}
+        ic = [str(a) for a in table.loc[table.get("interco", pd.Series(False, index=table.index)).astype(bool), "gl_account"]]
+        if ic:
+            cfg["intercompany"] = {"accounts": ic}
     tools = ["dashboard", "standardize_gl", "pnl_mapping", "flux", "controls"]
     if tb_map:
         cfg["opening_balances"] = {"file": str(files["opening_balances"]), "sheet": tb_map["sheet"],
@@ -392,7 +410,7 @@ def make_client(name: str, files: dict, gl_map: dict, table: pd.DataFrame, sourc
 
 
 def build(name: str, uploads: dict[str, tuple[str, bytes]], gl_map, table, sources, departments,
-          budget_map=None, tb_map=None, hr_map=None) -> Path:
+          budget_map=None, tb_map=None, hr_map=None, entities=None) -> Path:
     """Write the uploads and the three configs into a fresh temporary workspace; return its folder."""
     root = Path(tempfile.mkdtemp(prefix="toolkit_"))
     slug = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_") or "company"
@@ -403,7 +421,7 @@ def build(name: str, uploads: dict[str, tuple[str, bytes]], gl_map, table, sourc
         path = ws / "data" / f"{kind}_{Path(fname).name}"
         path.write_bytes(data)
         files[kind] = path
-    cfg = make_client(name, files, gl_map, table, sources, departments, budget_map, tb_map, hr_map)
+    cfg = make_client(name, files, gl_map, table, sources, departments, budget_map, tb_map, hr_map, entities)
     cfg["output"] = str(ws / "output" / f"{name} - Standardized GL.xlsx")
     for fname, content in (("client.yaml", cfg), ("pnl.yaml", make_pnl(table)), ("bs.yaml", make_bs(table))):
         (ws / fname).write_text(yaml.safe_dump(content, sort_keys=False, allow_unicode=True), encoding="utf-8")

@@ -163,6 +163,9 @@ def write_pack(path: Path, cfg: dict, owner: str, category: str, period: str, da
     month_label = pd.Timestamp(period + "-01").strftime("%b %Y")
     ytd_label = f"Jan-{month_label}"
     subtitle = f"Budget category: {category}  |  Month: {month_label}  |  YTD: {ytd_label}  |  Whole dollars"
+    if cfg.get("entities"):                       # say which entity (or the consolidated group) this pack is
+        from core.entity import label
+        subtitle = f"Entity: {label(cfg)}  |  " + subtitle
     opex = data[~data["payroll"] & ~data["btl"]]
     payroll = data[data["payroll"] & ~data["btl"]]
     btl = data[data["btl"]]
