@@ -40,7 +40,7 @@ NO_SUPPLIER = {"Manual Entry": "Accruals & manual journals (no supplier)",
 OTHER_NO_SUPPLIER = "Other entries - banking/adjustments (no supplier)"
 NO_SUPPLIER_ORDER = list(NO_SUPPLIER.values()) + [OTHER_NO_SUPPLIER]
 TAB_ORDER = ["Summary", "By Department", "P&L Flux", "Top Suppliers", "All Suppliers", "T&E Detail",
-             "T&E Vendors", "Payroll", "Headcount", "People Moves", "Payroll Bridge", "BTL", "Monthly Trend",
+             "T&E Vendors", "Payroll", "Headcount", "Employees", "People Moves", "Payroll Bridge", "BTL", "Monthly Trend",
              "YTD Transactions", "T&E Transactions"]
 CHECK = '"Ties","DOES NOT TIE"'
 
@@ -193,6 +193,8 @@ def write_pack(path: Path, cfg: dict, owner: str, category: str, period: str, da
     if hr:
         from opex_pack import hr_tabs
         hr_tabs.write(wb, ctx, hr, payroll, pay)
+        hr_tabs.employees_tab(wb, dict(ctx, dept_names=dept_names), hr,
+                              hr_tabs.detail_level(cfg, owner, consolidated))   # per-owner setting
     if consolidated:
         _by_department(wb, ctx, opex, bud, dept_names, summ["total_row"])
         if flux is not None:

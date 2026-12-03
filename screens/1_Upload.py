@@ -27,12 +27,14 @@ SAMPLES = {
                "help": "Brightwater Software, a fictitious SaaS company.",
                "dir": _first(ROOT / "sample_data", ROOT / "clients" / "brightwater" / "data"),
                "files": {"gl": "Brightwater_GL_2025-2026.xlsx", "budget": "Brightwater_Budget.xlsx",
-                         "opening_balances": "Brightwater_Opening_TB_2024-12-31.xlsx", "hr": "Brightwater_HR.xlsx"}},
+                         "opening_balances": "Brightwater_Opening_TB_2024-12-31.xlsx", "hr": "Brightwater_HR.xlsx",
+                         "coa": "Brightwater_COA.xlsx"}},
     "group": {"name": "Brightwater Group (sample)", "button": "Try a two-entity group",
               "help": "Brightwater Group: two legal entities in one GL (a Company column) with intercompany fees.",
               "dir": _first(ROOT / "sample_data" / "group", ROOT / "clients" / "brightwater_group" / "data"),
               "files": {"gl": "Group_GL_2025-2026.xlsx", "budget": "Group_Budget.xlsx",
-                        "opening_balances": "Group_Opening_TB_2024-12-31.xlsx", "hr": "Group_HR.xlsx"},
+                        "opening_balances": "Group_Opening_TB_2024-12-31.xlsx", "hr": "Group_HR.xlsx",
+                        "coa": "Group_COA.xlsx"},
               "entities": {"BWS": "Brightwater Software Inc", "BWC": "Brightwater Consulting LLC"}},
 }
 KINDS = [("gl", "General ledger", True, "Every journal line for the months to report on: one row per line."),
@@ -40,7 +42,10 @@ KINDS = [("gl", "General ledger", True, "Every journal line for the months to re
          ("opening_balances", "Opening trial balance", False,
           "Balances the day before the GL starts. Needed for the balance sheet and cash flow."),
          ("hr", "HR workbook", False, "Employees, people moves, payroll register, headcount plan (one sheet each). "
-                                      "Adds headcount and payroll tabs to the packs.")]
+                                      "Adds headcount and payroll tabs to the packs."),
+         ("coa", "Chart of accounts", False, "Account numbers with their names and types (e.g. Asset, Income, "
+                                             "Cost of Goods Sold, Expense). Sharpens where each account lands, fills "
+                                             "names the GL lacks, and includes accounts with no activity yet.")]
 NONE = "(not in my file)"
 
 st.title("Upload your files")
@@ -80,12 +85,13 @@ for kind, label, required, what in KINDS:
                           key=f"upf_{kind}", help=what)
     if up is not None:
         uploads[kind] = (up.name, up.getvalue())
-    elif sample and (sample["dir"] / sample["files"][kind]).exists():
+    elif sample and kind in sample["files"] and (sample["dir"] / sample["files"][kind]).exists():
         uploads[kind] = (sample["files"][kind], (sample["dir"] / sample["files"][kind]).read_bytes())
 if "gl" not in uploads:
     st.info("Upload a general ledger to start, or click **Try with sample data**.")
     st.stop()
-st.caption("Using: " + ", ".join(f"{k.replace('_', ' ')} ({v[0]})" for k, v in uploads.items()))
+_labels = {k: lab.lower() for k, lab, _, _ in KINDS}
+st.caption("Using: " + ", ".join(f"{_labels.get(k, k)} ({v[0]})" for k, v in uploads.items()))
 
 
 def to_excel_bytes(name_: str, data: bytes) -> tuple[str, bytes]:
@@ -203,6 +209,27 @@ if "opening_balances" in uploads:
             cols_map = {t_cols["gl_account"]: "gl_account"} | ({t_cols["entity"]: "entity"} if t_cols["entity"] else {})
             cols_map |= {v: k for k, v in t_amount.items()} if isinstance(t_amount, dict) else {t_amount: "amount"}
             tb_map = {"sheet": t_sheet, "as_of": str(as_of), "columns": cols_map}
+coa = None
+if "coa" in uploads:
+    with st.expander("Chart of accounts"):
+        c_sheet, c_raw = sheet_pick("coa", "Chart of accounts")
+        st.dataframe(c_raw.head(3), hide_index=True)
+        cg = w.guess_coa(list(c_raw.columns))
+        grid = st.columns(4)
+        c_cols = {}
+        for i, (f, req) in enumerate(w.COA_FIELDS):
+            opts = [NONE] + list(c_raw.columns)
+            with grid[i]:
+                ch = st.selectbox(f"{f.replace('_', ' ')}{' *' if req else ''}", opts,
+                                  index=opts.index(cg[f]) if cg[f] else 0, key=f"col_coa_{f}")
+            c_cols[f] = None if ch == NONE else ch
+        st.caption("Type is the account type in your system (Asset, Liability, Equity, Income, Cost of Goods Sold, "
+                   "Expense, Other Income...). Group is an optional reporting category.")
+        if c_cols["gl_account"]:
+            from core.loader import as_id
+            coa = c_raw.rename(columns={v: k for k, v in c_cols.items() if v})[[k for k, v in c_cols.items() if v]]
+            coa["gl_account"] = as_id(coa["gl_account"])
+            coa = coa[coa["gl_account"].notna()]
 if "hr" in uploads:
     with st.expander("HR workbook"):
         hr_map = {}
@@ -234,7 +261,7 @@ if problems:
 # ---------------------------------------------------------------- read the GL once
 gl_map = {"sheet": gl_sheet, "period_format": gl_fmt, "columns": mapping(gl_cols), "amount": gl_amount}
 sig = hashlib.md5(repr((sorted((k, hashlib.md5(v[1]).hexdigest()) for k, v in uploads.items()),
-                        gl_map, tb_map)).encode()).hexdigest()
+                        gl_map, tb_map, None if coa is None else coa.to_csv())).encode()).hexdigest()
 if st.session_state.get("up_sig") != sig:
     try:
         tmp = Path(st.session_state.setdefault("up_tmp", str(Path(__import__("tempfile").mkdtemp()))))
@@ -249,7 +276,7 @@ if st.session_state.get("up_sig") != sig:
         st.stop()
     bad = gl["gl_account"][pd.to_numeric(gl["gl_account"], errors="coerce").isna()].unique()
     st.session_state.update(up_sig=sig, up_gl=gl, up_bad=list(bad[:5]),
-                            up_table=w.account_table(gl, opening),
+                            up_table=w.account_table(gl, opening, coa),
                             up_sources=pd.DataFrame({"Journal source": sorted(gl["source_type"].dropna().astype(str)
                                                                               .unique())} if "source_type" in gl
                                                     else {"Journal source": []}),

@@ -37,6 +37,10 @@ SYNONYMS = {
     "debit": ["debit", "dr", "debit amount"],
     "credit": ["credit", "cr", "credit amount"],
     "amount": ["amount", "net amount", "net", "balance", "value"],
+    # chart of accounts
+    "account_type": ["account type", "acct type", "type", "account class", "class", "classification"],
+    "account_group": ["report line", "fs line", "financial statement line", "rollup", "group", "category",
+                      "subtype", "sub type", "detail type", "account subtype"],
     # budget
     "budget": ["budget", "plan", "budget amount", "amount", "forecast"],
     # HR (standard names first; the toolkit's own column names)
@@ -69,6 +73,7 @@ SYNONYMS = {
 GL_FIELDS = [("period", True), ("gl_account", True), ("entity", False), ("account_name", False), ("posting_date", False),
              ("cost_center", False), ("supplier", False), ("supplier_id", False), ("supplier_class", False),
              ("description", False), ("source_type", False), ("voucher", False), ("project", False)]
+COA_FIELDS = [("gl_account", True), ("account_name", False), ("account_type", False), ("account_group", False)]
 BUDGET_FIELDS = [("period", True), ("gl_account", True), ("cost_center", False), ("entity", False), ("budget", True)]
 HR_PARTS = {      # part: (label, default sheet words, [(standard column, required)])
     "employees": ("Employees", ["employee", "staff", "roster"],
@@ -118,6 +123,17 @@ def guess_columns(fields: list[tuple[str, bool]], columns: list[str]) -> dict[st
         if out[f]:
             taken.add(out[f])
     return {f: out[f] for f, _ in fields}
+
+
+def guess_coa(columns: list[str]) -> dict[str, str | None]:
+    """Columns of a chart of accounts. Here a 'Description' or 'Name' column is the account's name (in a GL
+    it would be the line's memo), so it gets a second look when the usual names don't match."""
+    g = guess_columns(COA_FIELDS, columns)
+    if not g["account_name"]:
+        taken = {v for v in g.values() if v}
+        g["account_name"] = next((c for c in columns if c not in taken and any(
+            w in _norm(c) for w in ("description", "name", "title"))), None)
+    return g
 
 
 def guess_sheet(sheets: list[str], words: list[str]) -> str:
@@ -219,11 +235,48 @@ PNL_KEYWORDS = [
 ]
 
 
+# Account types as accounting systems label them (QuickBooks, NetSuite, Xero, Sage...): (statement, line or None)
+TYPE_RULES = [
+    (["accumulated depreciation", "accum depr", "contra asset"], ("bs", "accum_depreciation")),
+    (["deferred revenue", "deferrevenue", "unearned", "contract liabilit"], ("bs", "deferred_revenue")),
+    (["bank", "cash"], ("bs", "cash")),
+    (["accounts receivable", "acctrec", "a/r", "receivable", "unbilledrec", "unbilled"], ("bs", "receivables")),
+    (["inventory"], ("bs", "inventory")),
+    (["fixed asset", "fixedasset", "property", "ppe"], ("bs", "fixed_assets")),
+    (["other current asset", "othcurrasset", "current asset", "prepaid", "deferexpense", "deferred expense"],
+     ("bs", "other_current_assets")),
+    (["other asset", "othasset", "non-current asset", "noncurrent asset", "long term asset", "long-term asset"],
+     ("bs", "other_assets")),
+    (["accounts payable", "acctpay", "a/p", "payable"], ("bs", "payables")),
+    (["credit card", "credcard"], ("bs", "accrued")),
+    (["other current liab", "othcurrliab", "current liab", "accrued"], ("bs", "accrued")),
+    (["long term liab", "longtermliab", "long-term liab", "non-current liab", "noncurrent liab", "loan", "debt"],
+     ("bs", "debt")),
+    (["equity", "capital", "retained"], ("bs", "equity")),
+    (["asset"], ("bs", None)),
+    (["liabilit"], ("bs", None)),
+    (["cost of goods", "cogs", "cost of sales", "cost of revenue", "direct cost"], ("pnl", "cogs")),
+    (["other income", "othincome", "non-operating income", "other expense", "othexpense", "non-operating expense",
+      "interest"], ("pnl", "other_net")),
+    (["depreciation", "amortization"], ("pnl", "da")),
+    (["income", "revenue", "sales"], ("pnl", "revenue")),
+    (["expense", "overhead", "operating"], ("pnl", None)),
+]
+
+
+def type_hint(text) -> tuple[str, str | None] | None:
+    """('bs' or 'pnl', a line or None) from a chart of accounts' type, e.g. 'Other Current Asset' or 'COGS'."""
+    t = str(text or "").strip().lower()
+    if not t or t == "nan":
+        return None
+    return next((hint for words, hint in TYPE_RULES if any(w in t for w in words)), None)
+
+
 def _match(name: str, keywords: list) -> str | None:
     return next((line for line, words in keywords if any(w in name for w in words)), None)
 
 
-def guess_line(account: str, name: str, net: float, opening: float = 0.0) -> str:
+def guess_line(account: str, name: str, net: float, opening: float = 0.0, acct_type=None, group=None) -> str:
     """A statement line for one account, from its name, its number and which side it sits on.
 
     Statement first: an account with an opening balance is on the balance sheet; otherwise the usual
@@ -231,9 +284,25 @@ def guess_line(account: str, name: str, net: float, opening: float = 0.0) -> str
     the line within that statement. A revenue-sounding name with a debit balance and no contra word
     (discount, returns) becomes an other expense.
     """
-    n = str(name or "").lower()
+    n = f"{name or ''} {group or ''}".lower().replace("nan", "")
     lead = str(account).strip()[:1]
     bs_hit, pnl_hit = _match(n, BS_KEYWORDS), _match(n, PNL_KEYWORDS)
+    hint = type_hint(acct_type) or type_hint(group)
+    if hint:                                       # the chart of accounts says which statement, maybe which line
+        statement, line = hint
+        if statement == "bs":
+            if bs_hit in ("accum_depreciation", "debt", "deferred_revenue") or not line:
+                return bs_hit or line or {"1": "other_current_assets", "2": "other_liabilities",
+                                          "3": "equity"}.get(lead, "other_assets")
+            return line
+        if line in ("cogs", "other_net", "da"):
+            return line
+        if line == "revenue":
+            return "other_net" if pnl_hit == "other_net" else "revenue"
+        # an expense: the name picks the opex line; never revenue
+        if pnl_hit in ("revenue", None):
+            return "other_opex"
+        return pnl_hit
     if abs(opening) >= 0.005:
         on_bs = True
     elif lead.isdigit():
@@ -260,16 +329,33 @@ def is_intercompany(name) -> bool:
     return any(w in n for w in INTERCO_WORDS)
 
 
-def account_table(gl: pd.DataFrame, opening: pd.Series | None = None) -> pd.DataFrame:
-    """One row per GL account with its name, net amount, lines and the guessed statement line."""
-    t = (gl.groupby("gl_account").agg(account_name=("account_name", "first"), net=("amount", "sum"),
-                                      lines=("amount", "size")).reset_index())
+def account_table(gl: pd.DataFrame, opening: pd.Series | None = None, coa: pd.DataFrame | None = None) -> pd.DataFrame:
+    """One row per GL account with its name, net amount, lines and the guessed statement line.
+
+    coa (optional): the chart of accounts with gl_account and any of account_name, account_type,
+    account_group. It fills missing names, adds accounts with no activity yet, and its types drive the guess."""
+    g = gl if "account_name" in gl else gl.assign(account_name=None)
+    t = (g.groupby("gl_account").agg(account_name=("account_name", "first"), net=("amount", "sum"),
+                                     lines=("amount", "size")).reset_index())
+    if coa is not None and len(coa):
+        c = coa.drop_duplicates("gl_account").set_index("gl_account")
+        extra = [a for a in c.index if a not in set(t["gl_account"])]
+        t = pd.concat([t, pd.DataFrame({"gl_account": extra, "account_name": None, "net": 0.0, "lines": 0})],
+                      ignore_index=True)
+        if "account_name" in c:
+            from_coa = t["gl_account"].map(c["account_name"])
+            t["account_name"] = t["account_name"].where(t["account_name"].notna() & (t["account_name"].astype(str) != ""),
+                                                        from_coa)
+        t["account_type"] = t["gl_account"].map(c["account_type"]) if "account_type" in c else None
+        t["account_group"] = t["gl_account"].map(c["account_group"]) if "account_group" in c else None
     if opening is not None and len(opening):
         extra = [a for a in opening.index if a not in set(t["gl_account"])]
         t = pd.concat([t, pd.DataFrame({"gl_account": extra, "account_name": None, "net": 0.0, "lines": 0})])
     op = opening if opening is not None else pd.Series(dtype=float)
-    t["line"] = [guess_line(a, nm, v, float(op.get(a, 0.0)))
-                 for a, nm, v in zip(t["gl_account"], t["account_name"], t["net"])]
+    types = t["account_type"] if "account_type" in t else [None] * len(t)
+    groups = t["account_group"] if "account_group" in t else [None] * len(t)
+    t["line"] = [guess_line(a, nm, v, float(op.get(a, 0.0)), ty, gr)
+                 for a, nm, v, ty, gr in zip(t["gl_account"], t["account_name"], t["net"], types, groups)]
     t["interco"] = [is_intercompany(nm) for nm in t["account_name"]]
     num = pd.to_numeric(t["gl_account"], errors="coerce")
     return t.assign(_n=num).sort_values(["_n", "gl_account"]).drop(columns="_n").reset_index(drop=True)
@@ -397,7 +483,7 @@ def make_client(name: str, files: dict, gl_map: dict, table: pd.DataFrame, sourc
         cfg["opex_packs"] = {"daybooks": daybooks, "sections": sections,
                              "te": {"card_sources": [s for s, k in sources.items() if k == "Corporate card"]}}
     if hr_map:
-        hr = {"file": str(files["hr"])}
+        hr = {"file": str(files["hr"]), "employee_detail": {"default": "names", "consolidated": "pay"}}
         for part, spec in hr_map.items():
             if part == "pay_components":
                 continue

@@ -4,6 +4,7 @@ import io
 import os
 import zipfile
 
+import pandas as pd
 import streamlit as st
 
 from core.budget import load_budget
@@ -65,6 +66,27 @@ if not months:
     st.warning("The GL has no months in the budget's year(s).")
     st.stop()
 period = st.selectbox("Month", months[::-1], format_func=lambda p: f"{p[5:]}/{p[:4]}")
+
+if cfg.get("hr"):                           # who sees which people, and whose pay, in their pack
+    from opex_pack.hr_tabs import DETAIL_LABELS, detail_level
+    with st.expander("Employee detail in each pack", expanded=False):
+        st.caption("Each pack can list the people in its departments. Choose per budget owner: no list, names "
+                   "and titles, or names with salary and payroll cost. Defaults come from the company's setup "
+                   "(hr: employee_detail).")
+        owners = sorted({str(d.get("owner")) for d in (cfg.get("departments") or {}).values() if d.get("owner")})
+        cons = (cfg.get("opex_packs") or {}).get("consolidated") or {}
+        cons_label = f"Consolidated pack ({cons.get('owner', 'Finance')})"
+        rows = [{"Pack owner": o, "Employee detail": DETAIL_LABELS[detail_level(cfg, o)]} for o in owners]
+        rows.append({"Pack owner": cons_label,
+                     "Employee detail": DETAIL_LABELS[detail_level(cfg, cons.get("owner", "Finance"), True)]})
+        edited = st.data_editor(pd.DataFrame(rows), hide_index=True, disabled=["Pack owner"], key="emp_detail",
+                                column_config={"Employee detail": st.column_config.SelectboxColumn(
+                                    options=list(DETAIL_LABELS.values()), required=True)})
+        back = {v: k for k, v in DETAIL_LABELS.items()}
+        chosen = dict(zip(edited["Pack owner"], edited["Employee detail"].map(back)))
+        cfg.setdefault("hr", {})["employee_detail"] = {
+            "default": "names", "consolidated": chosen.pop(cons_label),
+            "owners": {o: lvl for o, lvl in chosen.items()}}
 
 if st.button("Build Opex packs", type="primary"):
     from core.entity import suffix

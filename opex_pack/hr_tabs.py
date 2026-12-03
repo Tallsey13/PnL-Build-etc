@@ -430,3 +430,119 @@ def _bridge(wb, ctx, hr, payroll, pay, moves, months, names):
     for j in range(nn + 1):
         ws.column_dimensions[ws.cell(1, 2 + j).column_letter].width = 12
     ws.freeze_panes = "B7"
+
+
+# ---------------------------------------------------------------- Employees (optional, per owner)
+
+DETAIL_LEVELS = ("none", "names", "pay")        # no tab | names, titles, dates | plus salary and payroll cost
+DETAIL_LABELS = {"none": "No employee tab", "names": "Names and titles", "pay": "Names and pay"}
+
+
+def detail_level(cfg: dict, owner: str, consolidated: bool = False) -> str:
+    """How much of the Employees tab this owner's pack shows, from client.yaml:
+        hr:
+          employee_detail:
+            default: names                 # none | names | pay
+            consolidated: pay              # the finance pack (optional)
+            owners: {Marcus Lee: none}     # per budget owner (optional)
+    """
+    spec = (cfg.get("hr") or {}).get("employee_detail") or {}
+    owners = {str(k): v for k, v in (spec.get("owners") or {}).items()}
+    level = owners.get(str(owner)) or (spec.get("consolidated") if consolidated else None) or spec.get("default", "names")
+    return level if level in DETAIL_LEVELS else "names"
+
+
+def employees_tab(wb, ctx, hr: dict, level: str) -> None:
+    """One row per person in the pack's departments at any point this year: name, title, department, dates,
+    status, and (level 'pay') annual salary and this month's and YTD payroll cost charged to the pack."""
+    if level == "none" or not hr or "employees" not in hr:
+        return
+    months, period = ctx["months"], ctx["period"]
+    codes = hr["codes"]
+    ends = [pd.Period(m, "M").end_time.normalize() for m in months]
+    opening = pd.Timestamp(f"{period[:4]}-01-01") - pd.Timedelta(days=1)
+    seen, last_dept = {}, {}
+    for d in [opening] + ends:
+        r = _home_department(hr, d)
+        for x in r[r["dept"].isin(codes)].to_dict("records"):
+            seen[x["Employee ID"]] = x
+    end_roster = _home_department(hr, ends[-1]).set_index("Employee ID")
+    reg = hr.get("payroll_register", pd.DataFrame())
+    if len(reg):
+        reg = reg.assign(_dept=reg["Charged Department"].map(_code), _period=reg["Period"].astype(str).str[:7])
+        reg = reg[reg["_dept"].isin(codes) & reg["_period"].isin(months)]
+        for eid in reg["Employee ID"].unique():           # paid from the pack without being based in it
+            seen.setdefault(eid, None)
+    emp = hr["employees"].set_index("Employee ID")
+    dept_names = ctx.get("dept_names", {})
+    rows = []
+    for eid in seen:
+        e = emp.loc[eid] if eid in emp.index else None
+        if isinstance(e, pd.DataFrame):
+            e = e.iloc[0]
+        hire = pd.to_datetime(e["Hire Date"]) if e is not None else pd.NaT
+        term = pd.to_datetime(e.get("Termination Date")) if e is not None and pd.notna(e.get("Termination Date")) else pd.NaT
+        now = end_roster.loc[eid] if eid in end_roster.index else None
+        if now is not None and isinstance(now, pd.DataFrame):
+            now = now.iloc[0]
+        if now is None:
+            status = f"Left {term:%b %Y}" if pd.notna(term) else "Not employed at month end"
+            dept = (seen[eid] or {}).get("dept") if seen[eid] is not None else None
+        elif now["dept"] in codes:
+            status = f"Joined {hire:%b %Y}" if pd.notna(hire) and hire >= pd.Timestamp(f"{period[:4]}-01-01") else "Active"
+            dept = now["dept"]
+        else:
+            status = f"Moved to {dept_names.get(now['dept'], now['dept'])}"
+            dept = (seen[eid] or {}).get("dept") if seen[eid] is not None else now["dept"]
+        mine = reg[reg["Employee ID"] == eid] if len(reg) else reg
+        rows.append({"name": (e["Name"] if e is not None else (mine["Employee"].iloc[0] if len(mine) and "Employee" in mine else eid)),
+                     "id": eid, "title": e.get("Title") if e is not None else None,
+                     "dept": dept_names.get(dept, dept), "hire": hire, "term": term, "status": status,
+                     "salary": float(now["salary"]) if now is not None else (float(seen[eid]["salary"]) if seen[eid] else None),
+                     "month": float(mine.loc[mine["_period"] == period, "Amount"].sum()) if len(mine) else 0.0,
+                     "ytd": float(mine["Amount"].sum()) if len(mine) else 0.0,
+                     "active": now is not None and now["dept"] in codes})
+    rows.sort(key=lambda x: (not x["active"], str(x["dept"]), str(x["name"])))
+
+    ws = wb.create_sheet("Employees")
+    pay = level == "pay"
+    _title(ws, f"{ctx['owner']} - Employees", ctx["subtitle"],
+           "Everyone in this pack's departments at any month end this year, or paid from them. From the HR "
+           "workbook's Employees and Events tabs" + ("; pay from its Payroll tab (employer cost charged to these "
+           "departments)." if pay else ". Pay is not shown in this pack (setting: names and titles)."))
+    heads = ["Name", "Employee ID", "Title", "Department", "Hire date", "Leave date", "Status"]
+    if pay:
+        heads += ["Annual salary", f"Pay {ctx['month_label']}", "Pay YTD"]
+    _head(ws, 5, heads)
+    r = 6
+    for x in rows:
+        vals = [x["name"], x["id"], x["title"], x["dept"],
+                x["hire"].to_pydatetime() if pd.notna(x["hire"]) else None,
+                x["term"].to_pydatetime() if pd.notna(x["term"]) else None, x["status"]]
+        if pay:
+            vals += [x["salary"], round(x["month"], 2), round(x["ytd"], 2)]
+        for c, v in enumerate(vals, start=1):
+            cell = ws.cell(r, c, None if (isinstance(v, float) and pd.isna(v)) else v)
+            cell.font = _f(italic=not x["active"], color=None if x["active"] else "666666")
+        ws.cell(r, 5).number_format = ws.cell(r, 6).number_format = "mmm d, yyyy"
+        if pay:
+            for c in (8, 9, 10):
+                ws.cell(r, c).number_format = MONEY
+        r += 1
+    first, last = 6, r - 1
+    ws.cell(r, 1, "Total").font = _f(bold=True)
+    ws.cell(r, 7, f'=COUNTIF(G{first}:G{last},"Active")+COUNTIF(G{first}:G{last},"Joined*")' if rows else 0).font = _f(bold=True)
+    ws.cell(r, 7).number_format = '0" active"'
+    if pay:
+        for c in (9, 10):
+            col = ws.cell(r, c).column_letter
+            cell = ws.cell(r, c, f"=SUM({col}{first}:{col}{last})" if rows else 0)
+            cell.font, cell.number_format, cell.border = _f(bold=True), MONEY, TOP
+        total_ytd = round(float(reg["Amount"].sum()) if len(reg) else 0.0, 2)
+        ws.cell(r + 1, 9, "Payroll register YTD").font = _f(italic=True, color="666666")
+        ws.cell(r + 1, 10, total_ytd).number_format = MONEY
+        ws.cell(r + 2, 9, "Check").font = _f(italic=True, color="666666")
+        ws.cell(r + 2, 10, f"=IF(ABS(J{r}-J{r + 1})<0.01,{CHECK})").font = _f(bold=True, color="006100")
+    for col, width in zip("ABCDEFGHIJ", (24, 12, 26, 20, 13, 13, 22, 14, 14, 14)):
+        ws.column_dimensions[col].width = width
+    ws.freeze_panes = "B6"
