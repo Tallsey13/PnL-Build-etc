@@ -53,6 +53,65 @@ st.write("Start from your own exports. The toolkit guesses which column is which
          "belongs; you confirm or fix the guesses, then every screen in the sidebar works from your files. "
          "**Nothing is saved**: your files are used for this visit only.")
 
+# ---------------------------------------------------------------- quick restore
+with st.expander("Been here before? Quick restore from your setup file",
+                 expanded=not st.session_state.get("workspace")):
+    st.caption("Drop the setup file you downloaded last time together with your data files. The toolkit puts "
+               "each file in its place, reapplies your choices and sets the company up in one step.")
+    quick = st.file_uploader("Setup file and data files", type=["yaml", "yml", "xlsx", "xlsm", "xls", "csv"],
+                             accept_multiple_files=True, key="quick_files")
+    if quick:
+        setup_files = [f for f in quick if f.name.lower().endswith((".yaml", ".yml"))]
+        data_files = [f for f in quick if not f.name.lower().endswith((".yaml", ".yml"))]
+        if len(setup_files) != 1:
+            st.info("Include exactly one setup file (.yaml) with your data files.")
+        elif not data_files:
+            st.info("Now add your data files (at least the general ledger).")
+        else:
+            try:
+                saved = w.read_setup(setup_files[0].getvalue())
+                def _xl(f):
+                    if not f.name.lower().endswith(".csv"):
+                        return f.name, f.getvalue()
+                    buf = io.BytesIO()
+                    pd.read_csv(io.BytesIO(f.getvalue())).to_excel(buf, sheet_name="Sheet1", index=False)
+                    return Path(f.name).stem + ".xlsx", buf.getvalue()
+                placed, unmatched = w.match_files(saved, [_xl(f) for f in data_files])
+            except Exception as e:
+                st.error(f"Couldn't read that setup file: {e}")
+                placed, unmatched, saved = {}, [], None
+            if saved:
+                labels_q = {k: lab for k, lab, _, _ in KINDS}
+                st.write("**" + saved.get("company", "Company") + "**: " + ", ".join(
+                    f"{labels_q.get(k, k)} = {v[0]}" for k, v in placed.items()))
+                if unmatched:
+                    st.warning("These didn't match any file in your setup (different sheets or columns): "
+                               + ", ".join(unmatched) + ". Use the full screen below for them.")
+                if "gl" not in placed:
+                    st.error("None of these files looks like the general ledger in your setup.")
+                elif st.button("Restore and set up", type="primary"):
+                    with st.spinner("Setting up from your saved choices..."):
+                        try:
+                            ws_r, notes_r = w.rebuild(saved, placed)
+                            cfg_r = load_config(ws_r / "client.yaml")
+                            checks_r = run_checks(standardize_gl(cfg_r), saved.get("company", "Company"))
+                        except Exception as e:
+                            st.error(f"Restore failed: {e}. Use the full screen below.")
+                            st.stop()
+                    st.session_state["workspace"] = {"source": "upload", "folder": str(ws_r),
+                                                     "name": saved.get("company", "Company"),
+                                                     "inputs": [labels_q.get(k, k).lower() for k in placed]}
+                    st.session_state["up_checks"] = checks_r
+                    st.session_state["up_restore_notes"] = notes_r
+                    st.session_state["up_setup_bytes"] = setup_files[0].getvalue()
+                    st.rerun()
+    wsr = st.session_state.get("workspace")
+    if wsr and wsr.get("source") == "upload" and st.session_state.get("up_restore_notes") is not None \
+            and "up_checks" in st.session_state and not st.session_state.get("upf_gl"):
+        st.success(f"**{wsr['name']}** is set up from your saved choices. Open any screen in the sidebar.")
+        for n in st.session_state["up_restore_notes"]:
+            st.caption("• " + n)
+
 # ---------------------------------------------------------------- 1. files
 st.header("1. Your files")
 def _use_sample(which: str | None):
@@ -209,7 +268,7 @@ if "opening_balances" in uploads:
             cols_map = {t_cols["gl_account"]: "gl_account"} | ({t_cols["entity"]: "entity"} if t_cols["entity"] else {})
             cols_map |= {v: k for k, v in t_amount.items()} if isinstance(t_amount, dict) else {t_amount: "amount"}
             tb_map = {"sheet": t_sheet, "as_of": str(as_of), "columns": cols_map}
-coa = None
+coa, coa_map = None, None
 if "coa" in uploads:
     with st.expander("Chart of accounts"):
         c_sheet, c_raw = sheet_pick("coa", "Chart of accounts")
@@ -225,6 +284,7 @@ if "coa" in uploads:
             c_cols[f] = None if ch == NONE else ch
         st.caption("Type is the account type in your system (Asset, Liability, Equity, Income, Cost of Goods Sold, "
                    "Expense, Other Income...). Group is an optional reporting category.")
+        coa_map = {"sheet": c_sheet, "columns": c_cols}
         if c_cols["gl_account"]:
             from core.loader import as_id
             coa = c_raw.rename(columns={v: k for k, v in c_cols.items() if v})[[k for k, v in c_cols.items() if v]]
@@ -363,6 +423,15 @@ if st.button("Set up my company", type="primary"):
     st.session_state["workspace"] = {"source": "upload", "folder": str(ws), "name": name,
                                      "inputs": [k.replace("_", " ") for k in uploads]}
     st.session_state["up_checks"] = checks
+    used = {"gl": [gl_sheet]} | ({"budget": [budget_map["sheet"]]} if budget_map else {}) \
+        | ({"opening_balances": [tb_map["sheet"]]} if tb_map else {}) \
+        | ({"coa": [coa_map["sheet"]]} if coa_map else {}) \
+        | ({"hr": [v["sheet"] for k, v in hr_map.items() if isinstance(v, dict)]} if hr_map else {})
+    sigs = {k: {s: [str(c) for c in pd.read_excel(books[k], sheet_name=s, nrows=0).columns] for s in sheets}
+            for k, sheets in used.items()}
+    st.session_state["up_setup_bytes"] = w.export_setup(name, gl_map, table, sources, departments, budget_map,
+                                                        tb_map, hr_map, coa_map, entities, sigs)
+    st.session_state["up_restore_notes"] = None
     st.rerun()
 
 wsp = st.session_state.get("workspace")
@@ -370,3 +439,7 @@ if wsp and wsp.get("source") == "upload" and "up_checks" in st.session_state:
     st.success(f"**{wsp['name']}** is set up. Open **P&L**, **Flux Analysis** or **Opex Packs** in the sidebar.")
     st.dataframe(st.session_state["up_checks"], hide_index=True)
     st.caption("Change anything above and click **Set up my company** again to rebuild.")
+if st.session_state.get("up_setup_bytes") and wsp and wsp.get("source") == "upload":
+    st.download_button("Download my setup", st.session_state["up_setup_bytes"],
+                       file_name=f"{wsp['name']} - toolkit setup.yaml", mime="text/yaml",
+                       help="Your choices only, no data. Next time, drop it with your files under Quick restore.")

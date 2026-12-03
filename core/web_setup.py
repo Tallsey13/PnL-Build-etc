@@ -512,3 +512,116 @@ def build(name: str, uploads: dict[str, tuple[str, bytes]], gl_map, table, sourc
     for fname, content in (("client.yaml", cfg), ("pnl.yaml", make_pnl(table)), ("bs.yaml", make_bs(table))):
         (ws / fname).write_text(yaml.safe_dump(content, sort_keys=False, allow_unicode=True), encoding="utf-8")
     return ws
+
+
+# ---------------------------------------------------------------- save and restore a setup
+SETUP_VERSION = 1
+
+
+def export_setup(name: str, gl_map: dict, table: pd.DataFrame, sources: dict, departments: dict,
+                 budget_map=None, tb_map=None, hr_map=None, coa_map=None, entities=None,
+                 signatures: dict | None = None) -> bytes:
+    """Every choice made on the upload screen, as a small YAML file the visitor keeps. No data, only choices:
+    column matches, the line for each account, intercompany ticks, sources, departments, entity names,
+    and each file's sheets and columns (so a later upload can be matched to the right slot)."""
+    lines = {str(r.gl_account): {"line": r.line, **({"interco": True} if bool(getattr(r, "interco", False)) else {})}
+             for r in table.itertuples()}
+    doc = {"toolkit_setup": SETUP_VERSION, "company": name, "gl": gl_map, "budget": budget_map,
+           "opening_balances": tb_map, "hr": hr_map, "coa": coa_map, "accounts": lines,
+           "sources": {str(k): v for k, v in sources.items()},
+           "departments": {str(k): v for k, v in departments.items()},
+           "entities": entities or None, "files": signatures or {}}
+    return yaml.safe_dump({k: v for k, v in doc.items() if v is not None}, sort_keys=False,
+                          allow_unicode=True).encode("utf-8")
+
+
+def read_setup(data: bytes) -> dict:
+    doc = yaml.safe_load(data.decode("utf-8"))
+    if not isinstance(doc, dict) or "toolkit_setup" not in doc:
+        raise ValueError("This isn't a setup file saved by the toolkit.")
+    return doc
+
+
+def signature(book: pd.ExcelFile) -> dict[str, list[str]]:
+    return {s: [str(c) for c in pd.read_excel(book, sheet_name=s, nrows=0).columns] for s in book.sheet_names}
+
+
+def match_files(setup: dict, files: list[tuple[str, bytes]]) -> tuple[dict, list[str]]:
+    """Put each uploaded file in its slot (gl, budget, opening_balances, hr, coa) by its sheets and columns,
+    compared with what the setup recorded. Returns ({kind: (name, bytes)}, [names that matched nothing])."""
+    import io
+    wanted = setup.get("files") or {}
+    out, unmatched = {}, []
+    for fname, data in files:
+        try:
+            sig = signature(pd.ExcelFile(io.BytesIO(data), engine="openpyxl"))
+        except Exception:
+            unmatched.append(fname)
+            continue
+        best, best_score = None, 0.0
+        for kind, sheets in wanted.items():
+            if kind in out:
+                continue
+            need = [(s, set(cols)) for s, cols in sheets.items()]
+            hits = sum(1 for s, cols in need if s in sig and cols <= set(sig[s]))
+            score = hits / max(len(need), 1)
+            if score > best_score:
+                best, best_score = kind, score
+        if best and best_score >= 0.99:
+            out[best] = (fname, data)
+        else:
+            unmatched.append(fname)
+    return out, unmatched
+
+
+def rebuild(setup: dict, uploads: dict[str, tuple[str, bytes]]) -> tuple[Path, list[str]]:
+    """Set the company up again from a saved setup and freshly uploaded files. New accounts, sources,
+    departments and entities since the setup was saved get the usual guesses, and are listed in the notes."""
+    import io
+    from core.loader import as_id, standardize_gl
+    from pnl.balance_sheet import load_opening
+    tmp = Path(tempfile.mkdtemp(prefix="restore_"))
+    notes = []
+    (tmp / "gl.xlsx").write_bytes(uploads["gl"][1])
+    gl = standardize_gl({"gl": {"file": str(tmp / "gl.xlsx"), **setup["gl"]}, "default_owner": "Budget owner"})
+    tb_map = setup.get("opening_balances") if "opening_balances" in uploads else None
+    opening = None
+    if tb_map:
+        (tmp / "tb.xlsx").write_bytes(uploads["opening_balances"][1])
+        opening, _ = load_opening({"opening_balances": {"file": str(tmp / "tb.xlsx"), **tb_map}})
+    coa = None
+    cm = setup.get("coa")
+    if cm and "coa" in uploads:
+        c = pd.read_excel(io.BytesIO(uploads["coa"][1]), sheet_name=cm["sheet"], engine="openpyxl")
+        cols = {v: k for k, v in cm["columns"].items() if v}
+        coa = c.rename(columns=cols)[list(cols.values())]
+        coa["gl_account"] = as_id(coa["gl_account"])
+    table = account_table(gl, opening, coa)
+    saved = setup.get("accounts") or {}
+    known = table["gl_account"].astype(str).isin(saved)
+    table.loc[known, "line"] = table.loc[known, "gl_account"].astype(str).map(lambda a: saved[a]["line"])
+    table["interco"] = [bool(saved.get(str(a), {}).get("interco", False)) if k else bool(i)
+                        for a, k, i in zip(table["gl_account"], known, table.get("interco", [False] * len(table)))]
+    new = table.loc[~known, "gl_account"].astype(str).tolist()
+    if new:
+        notes.append(f"{len(new)} account(s) not in your saved setup were placed by the usual guess: "
+                     + ", ".join(new[:8]) + ("..." if len(new) > 8 else "") + ". Check them on the full screen.")
+    sources = dict(setup.get("sources") or {})
+    for s in gl["source_type"].dropna().astype(str).unique() if "source_type" in gl else []:
+        if s not in sources:
+            sources[s] = guess_source(s)
+            notes.append(f"New journal source '{s}' treated as {sources[s].lower()}.")
+    departments = dict(setup.get("departments") or {})
+    for c in gl["cost_center"].dropna().astype(str).unique() if "cost_center" in gl else []:
+        if c not in departments:
+            departments[c] = {"name": f"Department {c}", "owner": "Budget owner"}
+            notes.append(f"New department {c} added with no owner.")
+    entities = setup.get("entities")
+    if entities and "entity" in gl:
+        for e in gl["entity"].dropna().astype(str).unique():
+            entities.setdefault(e, e)
+    hr_map = setup.get("hr") if "hr" in uploads else None
+    budget_map = setup.get("budget") if "budget" in uploads else None
+    ws = build(setup.get("company", "My Company"), uploads, setup["gl"], table, sources, departments,
+               budget_map, tb_map, hr_map, entities)
+    return ws, notes
